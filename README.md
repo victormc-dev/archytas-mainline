@@ -9,6 +9,8 @@
 | 项 | 状态 |
 |---|---|
 | `archytas.dts` 编译 | ✅ Linux 6.12，`make ARCH=arm64 mediatek/archytas.dtb` 通过，无 warning，产出 4171 B |
+| 打包 boot.img | ✅ 自研 `mkbootimg_v1.py`，与官方 AOSP 镜像往返重打包**字节一致** |
+| 主线 Image.gz | ⏳ 本环境无 aarch64 工具链，需在你本机编译 |
 | 运行 | ⏳ 未上机。第一阶段目标：pstore 日志 + UART0 + eMMC0 + 按键 |
 | GPU / 音频 / Wi-Fi / 面板 | ❌ 主线无驱动，不在第一阶段范围 |
 
@@ -21,6 +23,8 @@
 - `无串口取日志.txt` —— **没有串口**时如何拿到主线 dmesg（复用 MTK 自己的 pstore 区）
 - `archytas-mainline-起步包.txt` —— 可行性核对、三张清单、推进顺序、风险回退
 - `dtb/archytas.dtb` —— 已编译产物
+- `mkbootimg_v1.py` —— 纯 Python 的 boot image 打包/解包器（header v0/v1），无 AOSP 工具时兜底
+- `打包boot说明.txt` —— 打包链的验证证据、本机编译 Image.gz 与一条命令打包的步骤、地址等价关系
 - `reference/` —— 原厂反编译 `wifi_stock.dts` 与主线 `mt6765-clk.h`
 
 ## 没有串口怎么办

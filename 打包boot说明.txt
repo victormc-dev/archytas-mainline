@@ -1,0 +1,52 @@
+打包 boot.img —— 现状与用法（2026-12-12）
+
+一、先说卡点
+  这台云环境里没有任何 aarch64 工具链：aarch64-linux-gnu-gcc、clang、lld 全都没有，
+  apt 也装不上（源里没有 flex/bison/dtc 的候选）。所以**主线的 Image.gz 我这边编不出来**，
+  这一步必须在你本机（WSL / Linux）做。
+
+  但"打包"这件事本身已经做完并验证过了，缺的只是一个 Image.gz 文件。
+
+二、打包器已验证（这不是"应该能行"，是对着真镜像验证过）
+  拿官方 release 里的 32 MiB 镜像 boot-archimedes-pure-32MiB.img 做往返：
+    1) unpack：kernel 10,454,881 B（其中尾部 84,094 B 是 DTB），ramdisk 0 B，
+       header v1 / page 2048 / kernel_addr 0x40080000 / ramdisk 0x51b00000 /
+       tags 0x47880000 / cmdline "bootopt=64S3,32S1,64S1 buildvariant=userdebug"
+    2) 用本仓库 mkbootimg_v1.py 按同样参数重打包（--pad-size 33554432）
+    3) cmp：**字节完全一致**，sha256 0cf83a48caa0a4852911fba2bb700b686cd4f6af6c12d893187953f17834c6a5
+  一致性覆盖了：头部 1648 字节布局、id=sha1(kernel+ramdisk) 算法、os_version 原值、
+  页对齐、kernel+dtb 拼接、32 MiB 补零。说明这个 Python 打包器和 AOSP mkbootimg 等价。
+
+  另外用"假内核（官方 Image.gz 去掉 dtb）+ 本仓库 archytas.dtb"跑通了整个脚本：
+    kernel_blob 10,374,958 = Image 10,370,787 + dtb 4,171
+    输出 33,554,432 B，header v1，尾部正确识别出 4171 字节 FDT
+  这证明"主线的 dtb 会被正确拼到 kernel 尾部"，也就是 Image.gz-dtb 的语义没搞错。
+
+三、你本机怎么用（一条命令）
+  1) 先把主线内核编出来（示例，按你自己的交叉工具链改）：
+       export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+       make defconfig
+       scripts/config -e PSTORE -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM
+       make -j$(nproc) Image.gz
+     （pstore 那几项也可直接把 mainline-pstore.config 追加进 .config）
+
+  2) 打 boot：
+       ./build_mainline_boot.sh <内核目录> dtb/archytas.dtb <initramfs.cpio.gz>
+
+     脚本逻辑：有 AOSP mkbootimg 就用它；没有就自动退回 mkbootimg_v1.py。
+     两条路径参数等价，都会做 kernel+dtb 拼接，都会把结果补到 32 MiB 并自检头部。
+
+四、地址说明（容易被绕进去的一点）
+  BoardConfig.mk 给的是 base 0x40078000 + kernel_offset 0x8000 + ramdisk_offset 0x11a88000
+  + tags_offset 0x07808000；官方镜像里实际是 base 0x40000000 + 0x80000 / 0x11b00000 / 0x7880000。
+  两种写法算出来的三个地址完全相同（0x40080000 / 0x51b00000 / 0x47880000），
+  second_addr 在 second_size=0 时不影响启动（官方值是 0x40f00000）。
+  所以脚本里 Python 分支用后一套，是为了和官方镜像逐字节对齐，便于做回归比对。
+
+五、刷机与回退（只动 boot）
+  备份：python mtk r boot boot-stock-backup.img
+  刷入：python mtk w boot boot-mainline.img
+  回退：python mtk w boot boot-stock-backup.img
+  跑崩→长按电源 10 秒→进 TWRP 取日志（见 无串口取日志.txt）
+
+  不要碰 dtbo / vbmeta / system / nvram。boot 分区上限 32 MiB，脚本会拦。
