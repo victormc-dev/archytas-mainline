@@ -53,8 +53,10 @@
 		#size-cells = <2>;
 		ranges;
 
-		mtk-log-region@47c80000 {
-			reg = <0 0x47c80000 0 0xf0000>;
+		/* vendor 的 ram_console(0x47c80000, 64K) 与 records 区(0x4f000) 只占位，
+		 * 与下面的 ramoops 首尾相接、不重叠（重叠会让 memblock 报 warning） */
+		mtk-log-reserved@47c80000 {
+			reg = <0 0x47c80000 0 0x4f000>;
 			no-map;
 		};
 

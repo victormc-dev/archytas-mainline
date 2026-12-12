@@ -1,0 +1,122 @@
+name: build-mainline
+
+# 在没有本地 aarch64 工具链的情况下，用 GitHub Actions 编主线内核 + 打 boot.img
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "主线内核版本（kernel.org tarball 名）"
+        default: "6.12"
+        required: true
+      cmdline_extra:
+        description: "额外 cmdline（可空）"
+        default: ""
+        required: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  CROSS: aarch64-linux-gnu-
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装交叉工具链与依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu bc bison flex \
+            libssl-dev libelf-dev cpio xz-utils
+
+      - name: 取回主线源码
+        run: |
+          V=${{ github.event.inputs.kernel_version || '6.12' }}
+          echo "kernel=$V"
+          curl -sSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$V.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          echo "KERNEL_DIR=$RUNNER_TEMP/linux-$V" >> "$GITHUB_ENV"
+          ls -d "$RUNNER_TEMP"/linux-*
+
+      - name: 放入 archytas 设备树
+        run: |
+          cp archytas.dts "$KERNEL_DIR/arch/arm64/boot/dts/mediatek/archytas.dts"
+          echo 'dtb-$(CONFIG_ARCH_MEDIATEK) += archytas.dtb' \
+            >> "$KERNEL_DIR/arch/arm64/boot/dts/mediatek/Makefile"
+
+      - name: 生成内核配置
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS defconfig
+          ./scripts/config \
+            -e ARCH_MEDIATEK \
+            -e SERIAL_8250 -e SERIAL_8250_CONSOLE -e SERIAL_8250_MT6577 \
+            -e MMC -e MMC_MTK -e MMC_BLOCK \
+            -e PINCTRL_MT6765 -e COMMON_CLK_MT6765 \
+            -e MTK_PMIC_WRAP -e MFD_MT6397 -e REGULATOR_MT6357 -e REGULATOR_FIXED_VOLTAGE \
+            -e PSTORE -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM \
+            -e KEYBOARD_GPIO -e INPUT_EVDEV \
+            -e DEVTMPFS \
+            -d MODULES \
+            -e LOCALVERSION_AUTO
+          # 内核版本串带上标记，方便在 last_kmsg 里一眼认出来
+          echo 'CONFIG_LOCALVERSION="-archytas-mainline"' >> .config
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
+          grep -E "CONFIG_(ARCH_MEDIATEK|SERIAL_8250_MT6577|MMC_MTK|PINCTRL_MT6765|COMMON_CLK_MT6765|MTK_PMIC_WRAP|MFD_MT6397|REGULATOR_MT6357|PSTORE_RAM|KEYBOARD_GPIO)=" .config || true
+
+      - name: 编译 Image.gz 与 dtb
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          make ARCH=$ARCH CROSS_COMPILE=$CROSS -j"$(nproc)" Image.gz mediatek/archytas.dtb
+          ls -l arch/arm64/boot/Image.gz arch/arm64/boot/dts/mediatek/archytas.dtb
+          cp .config "$GITHUB_WORKSPACE/kernel-config.txt"
+
+      - name: 编最小 initramfs
+        run: |
+          set -e
+          R="$RUNNER_TEMP/initramfs"
+          rm -rf "$R"
+          mkdir -p "$R"/{dev,proc,sys,tmp}
+          ${CROSS}gcc -static -O2 -o "$R/init" initramfs/init.c
+          chmod 755 "$R/init"
+          ( cd "$R" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 ) \
+            > "$GITHUB_WORKSPACE/initramfs.cpio.gz"
+          ls -l "$GITHUB_WORKSPACE/initramfs.cpio.gz"
+
+      - name: 打包 boot.img
+        run: |
+          set -e
+          python3 mkbootimg_v1.py pack \
+            --kernel "$KERNEL_DIR/arch/arm64/boot/Image.gz" \
+            --dtb "$KERNEL_DIR/arch/arm64/boot/dts/mediatek/archytas.dtb" \
+            --ramdisk initramfs.cpio.gz \
+            --base 0x40000000 --kernel-offset 0x80000 \
+            --ramdisk-offset 0x11b00000 --tags-offset 0x7880000 \
+            --page-size 2048 --header-version 1 \
+            --cmdline "console=ttyS0,921600n8 loglevel=8 ignore_loglevel panic=10 ${{ github.event.inputs.cmdline_extra }}" \
+            --pad-size 33554432 \
+            --out boot-archytas-mainline.img
+          python3 mkbootimg_v1.py info boot-archytas-mainline.img
+          cp "$KERNEL_DIR/arch/arm64/boot/dts/mediatek/archytas.dtb" archytas.dtb
+          cp "$KERNEL_DIR/arch/arm64/boot/Image.gz" Image.gz
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: archytas-mainline-boot
+          path: |
+            boot-archytas-mainline.img
+            Image.gz
+            archytas.dtb
+            kernel-config.txt
+            initramfs.cpio.gz
+          if-no-files-found: error
