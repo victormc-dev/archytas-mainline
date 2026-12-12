@@ -1,0 +1,102 @@
+Archytas 主线内核 第一次上机：刷机与取日志
+============================================
+
+一、这次产出的东西
+------------------
+文件：out/boot-archytas-mainline.img（33,554,432 字节，32 MiB）
+sha256：9a7109675c71d7e999e3192fdd028296550a524c91b55c2f8f0fc6781b1b567f
+
+镜像内容（mkbootimg_v1.py info 实测）：
+  header_version   1         header_size 1648
+  page_size        2048
+  kernel           25,726,914 字节 @0x40080000（Image.gz，尾部追加 4,175 字节 archytas.dtb）
+  ramdisk             295,197 字节 @0x51b00000（initramfs.cpio.gz，init 为静态 aarch64 二进制）
+  second                    0 @0x40f00000
+  tags_addr        0x47880000
+  cmdline          'console=ttyS0,921600n8 loglevel=8 ignore_loglevel panic=10 '
+
+内核配置要点（kernel-config.txt 里已逐条核对 =y，全内核零模块）：
+  ARCH_MEDIATEK / ARM_GIC_V3 / SERIAL_8250_MT6577 / SERIAL_8250_CONSOLE
+  MMC_MTK / MMC_BLOCK / PINCTRL_MT6765 / COMMON_CLK_MT6765
+  MTK_PMIC_WRAP / MFD_MT6397 / REGULATOR_MT6357
+  PSTORE / PSTORE_CONSOLE / PSTORE_PMSG / PSTORE_RAM
+  KEYBOARD_GPIO / DEVTMPFS
+内核版本串：Linux 6.12.x-archytas-mainline（/proc/version 里能一眼认出来）
+
+下载地址：https://github.com/victormc-dev/archytas-mainline/releases/tag/mainline-6.12-r1
+（手机浏览器直接点 boot-archytas-mainline.img 即可，别用微信传，容易被改名）
+
+二、怎么刷（三选一）
+--------------------
+A. TWRP（最稳，推荐）
+   1. adb push boot-archytas-mainline.img /sdcard/
+   2. TWRP → Install → Install Image → 选中该文件 → 分区选 Boot
+   3. 返回 → Reboot → System
+
+B. fastboot（如果这台 LK 开了 fastboot）
+   adb reboot bootloader
+   fastboot flash boot boot-archytas-mainline.img
+   fastboot reboot
+
+C. SP Flash Tool（TWRP 起不来时的兜底）
+   Download Only + 只勾 boot 分区，加载本 img，其余分区一律不勾，
+   以免误刷 preloader 把机器变砖。
+
+三、取日志（关键，没串口就靠这个）
+---------------------------------
+镜像本身已经埋好信号，流程：
+
+  1. 刷完重启，**等 90~120 秒**别动它。
+     用户态 init 每 10 秒往 /dev/kmsg 写一条 ARCHYTAS_ALIVE，
+     pstore console 把这些全落在 RAM 0x47cdf000 那块 256 KB 里。
+  2. 长按电源 10 秒强制关机（或 adb reboot recovery，只要能进 TWRP 就行）。
+  3. TWRP 里执行：
+       adb shell cat /proc/last_kmsg > last_kmsg.txt
+     或
+       adb pull /proc/last_kmsg last_kmsg.txt
+  4. 在文件里搜 ARCHYTAS_，共 7 个信号，按出现到哪一条判断死在哪：
+
+     ARCHYTAS_INIT_REACHED      进到用户态了（最想看到的那条）
+     ARCHYTAS_MOUNTS_OK         proc/sys/devtmpfs 挂载成功
+     ARCHYTAS_VERSION / CMDLINE / CPUINFO   内核自报身份
+     ARCHYTAS_IRQS              中断表前几行（看 GIC 有没有正常挂）
+     ARCHYTAS_EMMC              eMMC 名字（读不到说明 msdc 没起来）
+     ARCHYTAS_PSTORE_SYSFS_OK   pstore 注册成功
+     ARCHYTAS_IDLE / ALIVE     开始心跳
+
+  判读：
+  - 出现 INIT_REACHED + 一串 ALIVE  → 主线内核跑起来了，第一阶段成功。
+  - 只有内核早期日志、没有 INIT_REACHED → 死在驱动 probe 或 mount，
+    往前翻 "Unable to handle kernel" / "probe of ... failed" / "mtk-msdc" 字样。
+  - 整个文件是空的或只有一行 "ram_console: got buffer at ..." → 见下一节风险。
+
+四、必须知道的一个风险（第一次很可能撞上）
+------------------------------------------
+MTK 的 LK 在启动时通常会把自己从 dtbo 分区/内置 dtb 解析出的设备树通过
+x0 传给内核。只要 x0 是合法 FDT，内核就**不会**用我们追加在 Image.gz 尾部的那份
+archytas.dtb。那样一来：
+
+  - 我们的 ramoops 节点不存在 → /sys/fs/pstore 不出现 → last_kmsg 拿不到东西
+  - vendor DT 写的是 "mediatek,mt6761-pinctrl"，主线 pinctrl-mt6765 只认
+    "mediatek,mt6765-pinctrl" → pinctrl 不 probe → UART/eMMC 引脚没人管
+
+所以如果刷完 first_kmsg 是空的，下一步不是改内核，而是从 LK 侧把 DT 换掉：
+你手上正好有 LK 源码（vendor 仓库里 bootable/bootloader/lk 那一套），
+把 archytas.dtb 编进 LK 的 dtb 列表（或塞进 dtbo 分区）让 LK 传给内核，
+这是拿到我们这份设备树的唯一稳定方式。这一步等你确认第一次刷机结果再动。
+
+五、回退
+--------
+任何时候刷回官方镜像即可（同为 32 MiB、header v1，LK 不挑）：
+  TWRP → Install Image → boot 分区 → boot-archimedes-pure-32MiB.img
+仓库：https://github.com/agui4541/archimedes-kernel-64/releases/tag/auto-sha-381bb315bdda
+本机已存一份：/tmp/boot-archimedes-pure-32MiB.img
+sha256：0cf83a48caa0a4852911fba2bb700b686cd4f6af6c12d893187953f17834c6a5
+
+六、以后怎么自己出包
+--------------------
+仓库里已有 .github/workflows/build.yml，推 main 或手动 Run workflow 即可：
+  - 输入 kernel_version（默认 6.12），换版本不用改代码
+  - 产物在 Actions 的 archytas-mainline-boot artifact 里
+  - 改 cmdline 用 inputs.cmdline_extra
+每次构建约 35 分钟（ubuntu-latest 4 核，全内核无模块）。

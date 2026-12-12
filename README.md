@@ -10,8 +10,9 @@
 |---|---|
 | `archytas.dts` 编译 | ✅ Linux 6.12，`make ARCH=arm64 mediatek/archytas.dtb` 通过，无 warning，产出 4171 B |
 | 打包 boot.img | ✅ 自研 `mkbootimg_v1.py`，与官方 AOSP 镜像往返重打包**字节一致** |
-| 主线 Image.gz | ⏳ 本环境无 aarch64 工具链，需在你本机编译 |
-| 运行 | ⏳ 未上机。第一阶段目标：pstore 日志 + UART0 + eMMC0 + 按键 |
+| 主线 Image.gz | ✅ GitHub Actions 交叉编译产出 25,726,239 B（解压 70.8 MB），刷机 run [48990400392](https://github.com/victormc-dev/archytas-mainline/actions/runs/48990400392) 耗时约 35 分钟 |
+| boot.img | ✅ `mainline-6.12-r1` release：32 MiB、header v1、kernel+dtb 追加、288 KB initramfs |
+| 运行 | ⏳ 未上机。刷机与取日志步骤见 `刷机与取日志.txt` |
 | GPU / 音频 / Wi-Fi / 面板 | ❌ 主线无驱动，不在第一阶段范围 |
 
 ## 文件
@@ -25,6 +26,10 @@
 - `dtb/archytas.dtb` —— 已编译产物
 - `mkbootimg_v1.py` —— 纯 Python 的 boot image 打包/解包器（header v0/v1），无 AOSP 工具时兜底
 - `打包boot说明.txt` —— 打包链的验证证据、本机编译 Image.gz 与一条命令打包的步骤、地址等价关系
+- `initramfs/init.c` —— 最小静态 aarch64 init，向 `/dev/kmsg` 打 `ARCHYTAS_*` 心跳
+- `.github/workflows/build.yml` —— CI 全流程：取 6.12 源码 → 放 DTS → 交叉编译 Image.gz+dtb → 编 initramfs → `mkbootimg_v1.py` 打包 → 上传产物
+- `刷机与取日志.txt` —— 刷机三选一、`/proc/last_kmsg` 七个信号判读、回退、LK 传 DT 的风险
+- `out/` —— CI 产物本地副本（boot.img / Image.gz / dtb / config）
 - `reference/` —— 原厂反编译 `wifi_stock.dts` 与主线 `mt6765-clk.h`
 
 ## 没有串口怎么办
@@ -37,6 +42,8 @@ adb shell "cat /proc/last_kmsg > /tmp/last.txt" && adb pull /tmp/last.txt
 ```
 
 有 `Linux version` 就说明内核起来了；没有说明死在 ramoops probe 之前（约开机 1 秒内），查 MMU / 内存布局 / DTB 传参。
+
+**注意**：若 LK 自己持有一份 DT 并通过 x0 传给内核，内核不会用我们追加在 Image.gz 尾部的 `archytas.dtb`，ramoops 节点就不存在、日志必然为空。这种情况需要从 LK 侧替换 DTB（`bootable/bootloader/lk` 里编 `archytas.dtb` 进它的 dtb 列表，或写进 dtbo 分区）。
 
 ## 已知缺口
 
