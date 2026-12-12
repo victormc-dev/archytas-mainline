@@ -1,0 +1,148 @@
+Archytas（小爱老师 Wi-Fi 版）主线内核起步包
+核对日期：2026-12-12　内核基准：torvalds/linux master（6.17 开发期）
+
+=======================================================================
+一、结论
+
+能跑，但主线里没有这颗 SoC 的设备树。
+MT6765 的时钟 / 引脚 / PMIC / 串口 / eMMC 驱动都已在主线，唯独
+arch/arm64/boot/dts/mediatek/ 下没有任何 mt6765 或 mt6761 的 dtsi/dts
+（2020 年那套 v7 补丁没合进去）。所以第一份工作不是"适配"，是"自己写 SoC 描述"。
+
+好消息：启动链你已经掌控（自定义 boot、TWRP、AVB 验证已关），
+不需要破解签名，失败随时刷回。
+
+=======================================================================
+二、主线逐项核对（可复核）
+
+有：
+  drivers/clk/mediatek/clk-mt6765.c
+      compatible: mediatek,mt6765-topckgen / -infracfg / -apmixedsys
+  drivers/pinctrl/mediatek/pinctrl-mt6765.c
+      compatible: mediatek,mt6765-pinctrl（只认这一个，不认 mt6761-pinctrl）
+  drivers/soc/mediatek/mtk-pmic-wrap.c
+      compatible: mediatek,mt6765-pwrap，且已实现 PMIC_MT6357
+  drivers/regulator/mt6357-regulator.c（platform 驱动名 mt6357-regulator，由 MFD 实例化）
+  drivers/mfd/mt6397-core.c 支持 "mediatek,mt6357"
+  drivers/tty/serial/8250/8250_mtk.c 接受 "mediatek,mt6577-uart"（原厂 dtb 第二串就是它）
+  include/dt-bindings/clock/mt6765-clk.h（CLK_IFR_UART0=14、CLK_IFR_MSDC0=20、
+      CLK_IFR_MSDC0_SELF=51、CLK_IFR_MSDC0_SRC=56、CLK_TOP_UART_SEL=106）
+
+没有：
+  arch/arm64/boot/dts/mediatek 下无 mt6765/mt6761 任何 dts（只有 mt6755/mt6779/mt6795/mt6797）
+  drivers/mmc/host/mtk-sd.c 无 mediatek,mt6765-mmc（最接近的是 mt6779-mmc / mt8183-mmc）
+  GPU：mfg_clark@13000000 是 PowerVR GE8320，主线零驱动
+  音频：audio@11220000 + 一堆 mt_soc_* 节点走 MTK AFE，主线 mtk-afe 只覆盖 mt6797/mt8183 等
+  无线：consys@18002000 / wifi@18000000 是 MTK combo，只有厂商驱动
+  其余：camsys/ispsys、GCE/mailbox、SCP/SSPM、dvfsrc、m4u、trusty、充电
+
+=======================================================================
+三、三张清单
+
+A. 必须保留的硬件事实（从原厂 dtb 抄，不能改）
+   memory            0x40000000 + 0x20000000（512 MiB）
+   UART0             0x11020000，SPI 35，原厂波特率 921600
+   GICv3             0x0c000000（dist）+ 0x0c080000（ redist）
+   sysirq            0x10200a80（mediatek,mt6577-sysirq）
+   arch timer        13 MHz（原厂 clock-frequency 0xc65d40）
+   clk26m / clk32k   26 MHz / 32 kHz
+   pwrap             0x1000d000，SPI 123 → PMIC 是 MT6357
+   eMMC(msdc0)       0x11230000，SPI 23，8 bit，non-removable，bootable
+   按键              gpio 92 / 9 / 10，code 464 / 313 / 311
+   DSI0              0x14014000，SPI 169；MMSYS 0x14000000
+
+B. 能换成主线驱动（改 compatible / 属性即可）
+   串口      加 "mediatek,mt6577-uart" 作 fallback
+   pwrap     改 "mediatek,mt6765-pwrap"，子节点兼容 "mediatek,mt6357"
+   PMIC      mt6397 MFD → mt6357-regulator（platform 驱动，DT 不需要 of_match）
+   clk       三处改 mt6765-topckgen / -infracfg / -apmixedsys，时钟号取 mt6765-clk.h
+   pinctrl   改 "mediatek,mt6765-pinctrl"（mt6761 名字主线不认）
+   eMMC      用 mtk-sd，compatible 先试 mt8183-mmc，不行换 mt6779-mmc
+   按键      gpio-keys
+   画面      simple-framebuffer（借 LK 建好的 fb，不必写 panel 驱动）
+
+C. 主线没有（要自写或放弃）
+   PowerVR GPU（mfg_clark）            → 放弃，纯软件渲染
+   MTK AFE + MT6357 codec + AW87329   → 要写 DAI/DAPM 与 codec，工作量最大
+   CONSYS（Wi-Fi/BT/GPS）             → 只能先用 USB 网卡过渡
+   摄像头 / GCE / SCP / SSPM / m4u    → 暂不需要，跳过
+   面板驱动                           → 需要面板型号与初始化序列，DSI 点亮是独立工程
+
+=======================================================================
+四、推荐推进顺序（每步都能回退）
+
+第 0 步：只验证"主线能不能过 early init"
+  用 archive 里的 archytas.dts + mt6765-lite.dtsi 编出 dtb，
+  内核只开 CONFIG_ARM64 + MTK 基础项 + pstore（见 mainline-pstore.config），
+  initramfs 用 busybox，build_mainline_boot.sh 打包成 32 MiB 以内的 boot，
+  只刷 boot，跑完强制重启进 TWRP 读 /proc/last_kmsg（详见第七节）。
+
+第 1 步：串口 + 定时器 + GIC
+  关注 log：Booting Linux / GICv3 初始化 / arch_timer / "mediatek,mt6577-uart" probe。
+  这一步的坑通常是 clock 绑定（baud 父时钟）与 sysirq 的 interrupt-parent 顺序。
+
+第 2 步：eMMC
+  先按 3.3V / 52 MHz 跑（不要 hs200/hs400，1.8V 切换要靠 PMIC），
+  能 mount initramfs 之外的 rootfs，再回头接 PMIC。
+
+第 3 步：PMIC（pwrap + mt6357）
+  pwrap probe 成功后才有 vmmc/vqmmc，才能开 HS200/HS400，也才有充电与电量。
+  这一步最容易卡在 pwrap 的 spi 时钟来源，需要对照 pwrap_mt6765 的 clk 名字。
+
+第 4 步（可选）：simple-framebuffer 出画面；再往后才是触摸/音频/无线。
+
+=======================================================================
+五、风险与回退
+
+只刷 boot 分区，不碰 dtbo / vbmeta / system / nvram / protect。
+刷前必须：python mtk r boot boot-stock-backup.img
+回退：     python mtk w boot boot-stock-backup.img
+注意 boot 分区上限 32 MiB（33554432 字节），超了会写坏分区。
+主线内核不要带 androidboot.* 参数，否则会被当成 Android 引导流程。
+rootfs 建议用 initramfs 起步：原厂 system 是 Android + SELinux，主线 /init 跑不起来。
+
+=======================================================================
+七、没有串口的日志方案（已在 vendor 源码里核对过，不是猜的）
+
+原厂 vendor 内核自己就带 pstore/ramoops，固定地址 0x47c90000、0xe0000，
+这就是 /proc/last_kmsg 的数据源；MTK 重启不会清这段 RAM。
+两侧签名算法一致（PERSISTENT_RAM_SIG 0x43474244，console 区 sig 传 0，
+头部都是 12 字节 u32 sig + start + size），所以主线把自己的 console 区
+摆到 vendor console 区同一物理地址，TWRP 就能把主线 dmesg 当"上次日志"读出来。
+
+vendor 各 zone 偏移（按 vendor fs/pstore/ram.c 推算）：
+  records 0x4f000 / console 0x40000 @0x47cdf000 / bprz 0x40000 /
+  ftrace 0x1000 / pmsg 0x10000
+archytas.dts 已按此写 ramoops@47cdf000，size 0x50000，console 0x40000，
+pmsg 0x10000，不设 record-size（records 关掉，console 才落在区首）。
+
+取日志：刷 boot → 开机跑 → 长按电源 10 秒强制重启 → 进 TWRP →
+  adb shell "cat /proc/last_kmsg > /tmp/last.txt" && adb pull /tmp/last.txt
+
+判读：
+  有 "Linux version"  → 内核起来了，照 log 修（多发在 clock 绑定 / uart / mmc）
+  没有              → 死在 ramoops probe 之前（约开机 1 秒内），查 MMU、内存布局、DTB 传参
+  完全空            → LK 没认可镜像（header v1 参数）或 DTB 没解析
+
+自证：TWRP 里 dmesg | grep 'pstore:address'，应为 0x47c90000 / 0xe0000 /
+console_size 0x40000；不一致就按实际值改 DTS。
+
+附带发现：vendor 仓库 arch/arm64/boot/dts/mediatek/ 下就有完整的
+mt6761.dts（75 KB，扁平全量）和 mt6765.dts，是源码级的地址/时钟事实表，
+比反编译 wifi_stock.dts 准。下一步可以按它逐节点转主线绑定，不必手工反推。
+
+=======================================================================
+六、文件清单
+
+mt6765-lite.dtsi   已废弃（被 archytas.dts 吸收，删除）
+archytas.dts       单文件自包含设备树：GICv3/sysirq/13MHz timer/topckgen/infracfg/
+                   apmixedsys/mt6765-pinctrl/mt6765-pwrap/UART0/eMMC0/按键/ramoops
+                   —— 已用 Linux 6.12 实测 make ARCH=arm64 mediatek/archytas.dtb 通过
+archytas.dts使用说明.txt  与 vendor 版的对应表、编译与打包步骤、已知缺口
+build_mainline_boot.sh  按 BoardConfig 的 base/offset/header v1 打包，并检查 32 MiB 上限
+mainline-pstore.config  主线内核要开的 pstore 项（无串口取日志的前提）
+无串口取日志.txt        从刷机到 adb 拉 /proc/last_kmsg 的完整步骤与判读方法
+
+仍需你提供才能继续补的两样：
+1) LK 或 vendor dmesg 里的 framebuffer 基地址 / 分辨率 / stride（做 simplefb 用）
+2) 面板型号（写 DSI panel 驱动用，可先从 vendor dtb 的 lcm 节点或 kernel logo 配置里找）

@@ -1,0 +1,65 @@
+没有串口，怎么拿到主线的开机日志
+
+原理：
+  这块板子的原厂 vendor 内核（也就是 TWRP 在用的那个内核）本来就把内核日志写进
+  一段固定的 RAM：pstore / ramoops，地址 0x47c90000，大小 0xe0000。
+  这就是 MTK 的 /proc/last_kmsg 的数据来源。RAM 内容在 MTK 重启后不会被
+  预加载器/LK 清掉，所以"跑崩了 → 重启 → 进 TWRP → 读出来"这条路本来就走得通。
+  主线内核只要把自己的 pstore console 区放在同一个物理地址、同样大小、
+  同样签名，vendor 侧就能把它当成"上一次的日志"读出来。
+
+  两侧的签名算法已核对一致：都是 fs/pstore/ram_core.c 里
+  PERSISTENT_RAM_SIG = 0x43474244，console 区传入的 sig 都是 0，
+  头部结构都是 u32 sig + start + size + data（12 字节）。
+
+  vendor 侧各区的偏移（按 vendor fs/pstore/ram.c 的 probe 逻辑算）：
+    基址 0x47c90000，总 0xe0000
+    records 0x4f000  (79 条 × 0x1000)
+    console 0x40000  → 0x47cdf000   ← 主线要把自己的 console 区正好放这里
+    bprz    0x40000
+    ftrace  0x1000
+    pmsg    0x10000
+  所以 archytas.dts 里写的是 ramoops@47cdf000，size 0x50000，
+  console-size 0x40000，pmsg-size 0x10000，不设 record-size。
+
+操作步骤：
+
+  1) 编内核时打开 mainline-pstore.config 里的几项（PSTORE / CONSOLE / PMSG / RAM）。
+     cmdline 建议加 loglevel=8 ignore_loglevel，把早期信息也写进去。
+
+  2) 刷入只改 boot 的镜像（build_mainline_boot.sh 产出的那个），开机让它跑。
+     如果它 panic 或挂死，长按电源 10 秒强制断电重启。
+
+  3) 进 TWRP（音量键 + 电源那条你已经熟悉的路），接上 adb：
+
+       adb shell "cat /proc/last_kmsg > /tmp/last.txt"
+       adb pull /tmp/last.txt
+
+     /proc/last_kmsg 前面会有一段 ram_console 头部信息（hw_status、fiq step），
+     后面就是 pstore console 区的内容，也就是主线的 dmesg。
+
+  4) 判断：
+     - 看到 "Linux version ..." 及后面的 log  → 内核起来了，直接照着 log 修
+       （最常见的顺序是：clock 绑定失败 → uart 无输出 → mmc 无 data）
+     - /proc/last_kmsg 里只有 vendor 自己的旧日志、没有 "Linux version"
+       → 主线死在 pstore 注册之前（ramoops 是 platform 驱动，probe 在
+         initcall 阶段，也就是内核起来后约 1 秒）：问题在更早的地方，
+         优先怀疑 MMU/内存布局、DTB 传参、early console 之前就 panic
+     - 完全空 → 连 DTB 都没解析成功，或镜像没被 LK 认可（header v1 参数）
+
+  ⚠ 进 TWRP 后尽快读。TWRP 自己的内核会继续往同一个 console 区追加日志，
+    读晚了可能把主线的部分内容顶掉（0x40000 = 256 KiB，一般够用）。
+
+另外两个可以自证的点：
+
+  A. 先在 TWRP 里确认 vendor 侧的地址与大小符合预期：
+       adb shell "dmesg | grep -i 'pstore:address'"
+     正常会打印 pstore:address is 0x47c90000, size is 0xe0000,
+     console_size is 0x40000。对不上说明你这版 TWRP 内核配置改过，
+     那就按实际值改 archytas.dts 的 ramoops 节点。
+
+  B. 如果 /proc/last_kmsg 不给你原文（seq 文件被裁剪），
+     直接把 pstore 文件系统里的东西拷出来：
+       adb shell "ls -l /sys/fs/pstore"
+       adb shell "cat /sys/fs/pstore/* > /tmp/p.txt"; adb pull /tmp/p.txt
+     pstore console 在 vendor 侧注册后，旧记录会以 dmesg-ramoops-N 名字出现。

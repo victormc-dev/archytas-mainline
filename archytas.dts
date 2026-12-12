@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Xiaomi "Archytas" — 小爱老师 Wi-Fi 版（MT6761 / MT6765 家族）
+ *
+ * 自我包含的单文件设备树（不再依赖自写的 dtsi），面向主线 Linux 6.x。
+ * 地址/中断/时钟来源：vendor 内核 arch/arm64/boot/dts/mediatek/mt6761.dts
+ * 与原厂反编译 port/wifi_stock.dts 双向核对；compatible 全部换成主线驱动认的名字。
+ *
+ * 第一阶段目标：串口（无外接线，靠 pstore 取日志）+ eMMC + 按键。
+ * 明确不启用：GPU(PowerVR GE8320)、音频(MTK AFE / MT6357 codec / AW87329)、
+ *           CONSYS(Wi-Fi/BT/GPS)、摄像头、GCE、SCP/SSPM、m4u、DSI 面板。
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/mt6765-clk.h>
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	model = "Xiaomi Archytas (Xiao Ai Teacher, Wi-Fi)";
+	compatible = "xiaomi,archytas", "mediatek,mt6761";
+
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&sysirq>;
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		/* 不带 androidboot.*，否则内核会按 Android 引导流程走 */
+		bootargs = "console=ttyS0,921600n8 loglevel=8 ignore_loglevel panic=10";
+	};
+
+	/* 512 MiB @ 0x40000000（原厂 memory 节点原值） */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x20000000>;
+	};
+
+	/*
+	 * MTK 日志保留区：重启后不清，是这块板子唯一的"串口替代品"。
+	 * vendor 侧 pstore/ramoops 布局（由 vendor fs/pstore/ram.c probe 逻辑算出）：
+	 *   基址 0x47c90000 总 0xe0000
+	 *   records 0x4f000 → console 0x40000 @0x47cdf000
+	 *   bprz 0x40000 / ftrace 0x1000 / pmsg 0x10000
+	 * 两侧签名一致（PERSISTENT_RAM_SIG 0x43474244，console 区传入 sig 都是 0，
+	 * 头部 12 字节 = u32 sig + start + size），所以把主线 console 区压在
+	 * 0x47cdf000、大小 0x40000，TWRP 的 /proc/last_kmsg 就能读出来。
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		mtk-log-region@47c80000 {
+			reg = <0 0x47c80000 0 0xf0000>;
+			no-map;
+		};
+
+		ramoops@47cdf000 {
+			compatible = "ramoops";
+			reg = <0 0x47cdf000 0 0x50000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x10000>;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0>;
+			enable-method = "psci";
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x1>;
+			enable-method = "psci";
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x2>;
+			enable-method = "psci";
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x3>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	/* 原厂 clock-frequency = 0xc65d40 = 13 MHz */
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+		clock-frequency = <13000000>;
+	};
+
+	clocks {
+		clk26m: clk26m {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <26000000>;
+			clock-output-names = "clk26m";
+		};
+
+		clk32k: clk32k {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <32000>;
+			clock-output-names = "clk32k";
+		};
+	};
+
+	/* eMMC 供电：PMIC 还没接上时先用 3.3V，只跑 52 MHz */
+	vemmc: regulator-vemmc {
+		compatible = "regulator-fixed";
+		regulator-name = "vemmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* 按键：原厂 gpio-keys 的 GPIO 与 linux,code 原值照搬 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		key-playback {
+			label = "playback";
+			gpios = <&pio 92 GPIO_ACTIVE_LOW>;
+			linux,code = <464>;
+			wakeup-source;
+		};
+
+		key-r2 {
+			label = "Button_R2";
+			gpios = <&pio 9 GPIO_ACTIVE_LOW>;
+			linux,code = <313>;
+			wakeup-source;
+		};
+
+		key-r1 {
+			label = "Button_R1";
+			gpios = <&pio 10 GPIO_ACTIVE_LOW>;
+			linux,code = <311>;
+			wakeup-source;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gic: interrupt-controller@c000000 {
+			compatible = "arm,gic-v3";
+			#interrupt-cells = <3>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			#redistributor-regions = <1>;
+			interrupt-controller;
+			reg = <0 0x0c000000 0 0x40000>,
+			      <0 0x0c080000 0 0x200000>;
+			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/* 原厂 intpol-controller@10200a80 */
+		sysirq: interrupt-controller@10200a80 {
+			compatible = "mediatek,mt6577-sysirq", "mediatek,mt2701-sysirq";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupt-parent = <&gic>;
+			reg = <0 0x10200a80 0 0x50>;
+		};
+
+		topckgen: clock-controller@10000000 {
+			compatible = "mediatek,mt6765-topckgen";
+			reg = <0 0x10000000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		infracfg: clock-controller@10001000 {
+			compatible = "mediatek,mt6765-infracfg";
+			reg = <0 0x10001000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		apmixedsys: clock-controller@1000c000 {
+			compatible = "mediatek,mt6765-apmixedsys";
+			reg = <0 0x1000c000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * 主线 pinctrl 只认 mt6765-pinctrl（原厂写的是 mt6761-pinctrl）。
+		 * 第一阶段不写 pinmux 状态：UART0 / eMMC 的脚 LK 已经复用好了，
+		 * 内核不重配也能用；这里只提供 GPIO 与 EINT 能力给按键。
+		 * 主线 mtk-eint 用 2 个 cell（eint 号 + 触发类型），不是原厂的 4 个。
+		 */
+		pio: pinctrl@1000b000 {
+			compatible = "mediatek,mt6765-pinctrl";
+			reg = <0 0x1000b000 0 0x1000>;
+			interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		/* 主线 pwrap 不需要 clocks；原厂 IRQ 是 SPI 123 */
+		pwrap: pwrap@1000d000 {
+			compatible = "mediatek,mt6765-pwrap";
+			reg = <0 0x1000d000 0 0x1000>;
+			interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/*
+		 * TODO：PMIC 节点的前提是知道 PMIC 的 INT 接在哪根 EINT/GPIO。
+		 * 主线 mt6397 MFD probe 里 platform_get_irq 是硬性的，拿不到直接返回，
+		 * 所以先空着，别让它白白报 -ENODEV。以后填成这样：
+		 *
+		 * pmic: pmic {
+		 *	compatible = "mediatek,mt6357";
+         *	interrupt-parent = <&pio>;
+         *	interrupts = <<PMIC_INT_EINT> IRQ_TYPE_LEVEL_HIGH>;
+         *	#interrupt-cells = <2>;
+         *	interrupt-controller;
+         * };
+         */
+
+		/* 原厂 baud 直接挂 26 MHz（921600 由分频实现），bus 是 UART0 门控 */
+		uart0: serial@11020000 {
+			compatible = "mediatek,mt6761-uart", "mediatek,mt6577-uart";
+			reg = <0 0x11020000 0 0x1000>;
+			interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&clk26m>, <&infracfg CLK_IFR_UART0>;
+			clock-names = "baud", "bus";
+			status = "okay";
+		};
+
+		/*
+		 * eMMC0。主线 mtk-sd 没有 mt6765 专用 data，先借 mt8183：
+		 * 同为 MSDC IP，差异主要是时序参数（真跑起来后再抠）。
+		 * source = topckgen 的 MSDC50_0 mux；hclk = infracfg 门控。
+		 */
+		mmc0: mmc@11230000 {
+			compatible = "mediatek,mt8183-mmc";
+			reg = <0 0x11230000 0 0x10000>;
+			interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>,
+				 <&infracfg CLK_IFR_MSDC0>;
+			clock-names = "source", "hclk";
+			bus-width = <8>;
+			max-frequency = <52000000>;
+			non-removable;
+			no-sd;
+			no-sdio;
+			cap-mmc-highspeed;
+			vmmc-supply = <&vemmc>;
+			status = "okay";
+			/* PMIC 通了再补 mmc-hs200-1_8v / mmc-hs400-1_8v / vqmmc */
+		};
+	};
+};

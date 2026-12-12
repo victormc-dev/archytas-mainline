@@ -1,0 +1,55 @@
+archytas.dts 使用说明（2026-12-12）
+
+一、这份 DTS 是什么
+  单文件、自包含，可直接放进主线内核 arch/arm64/boot/dts/mediatek/。
+  已用 Linux 6.12 源码实测编译通过（DTC 无报错、无 warning）：
+    archytas.dtb  4171 字节
+  内容只覆盖第一阶段：GICv3 / sysirq / 13MHz 定时器 / 三套时钟控制器 /
+  引脚控制器 / pwrap / UART0 / eMMC0 / 按键 / pstore 日志保留区。
+
+二、与 vendor 版 mt6761.dts 的对应关系（换掉了哪些）
+  vendor                                 主线（本文件）
+  mediatek,topckgen(-ao)                 mediatek,mt6765-topckgen
+  mediatek,infracfg_ao / infracfg        mediatek,mt6765-infracfg（只留一个）
+  mediatek,apmixed                       mediatek,mt6765-apmixedsys
+  mediatek,mt6761-pinctrl                mediatek,mt6765-pinctrl（主线不认 mt6761）
+    #interrupt-cells = 4                 #interrupt-cells = 2（主线 mtk-eint）
+  mediatek,pwrap                         mediatek,mt6765-pwrap（且不需要 clocks）
+  mediatek,msdc                          mediatek,mt8183-mmc（借数据，见四）
+  mediatek,mt_pmic                      暂不启用（见三）
+  uart0: baud=<clk26m>, bus=UART0 门控  原样保留（921600 由 26MHz 分频得到）
+
+  修正了两处我之前骨架里的错误：pinctrl 的 IRQ 是 SPI 115（不是 123），
+  pwrap 的 IRQ 是 SPI 123；pwrap 不需要 "spi" 时钟。
+
+三、为什么 PMIC 节点空着
+  主线 mt6397 MFD 的 probe 里 platform_get_irq 是硬性的，PMIC 节点没有中断
+  就直接返回，regulator/rtc 全都起不来。要启用必须知道 PMIC 的 INT 接在
+  哪根 EINT/GPIO。目前 eMMC 用 fixed-regulator 顶 3.3V，第一阶段不需要 PMIC。
+  等你翻到 INT 引脚（vendor dts 的 eint 表 / LK 的 gpio 配置 / 板子上量）后，
+  按注释里的模板补 pmic 节点即可。
+
+四、eMMC 借 mt8183 数据的风险
+  主线 mtk-sd 没有 mt6765/mmc1 的 compatible，最接近的两个是 mt6779 与 mt8183。
+  本文件用 mt8183：差异主要在 pad tune / hs400 时序，52MHz 3.3V 阶段基本不碰。
+  如果 probe 报 "mmc0: error -EINVAL" 或识别不到容量，换 mt6779-mmc 再试一次：
+    compatible = "mediatek,mt6779-mmc";
+  第二个 reg 区（msdc top）是可选的，不写不影响 probe（驱动里做了 IS_ERR 兜底）。
+
+五、怎么用
+  1) 放进内核树：
+       cp archytas.dts <kernel>/arch/arm64/boot/dts/mediatek/
+       echo 'dtb-$(CONFIG_ARCH_MEDIATEK) += archytas.dtb' \
+            >> <kernel>/arch/arm64/boot/dts/mediatek/Makefile
+  2) 编：
+       make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- mediatek/archytas.dtb
+     （只编 dtb 不需要交叉工具链，host gcc 就够；要编 Image 才需要）
+  3) 打包：
+       ./build_mainline_boot.sh <kernel> arch/arm64/boot/dts/mediatek/archytas.dtb \
+                                initramfs.cpio.gz
+  4) 刷 boot（先备份），跑完强制重启进 TWRP 取日志：
+       见 无串口取日志.txt
+
+六、还缺的两样（有就能继续往下推）
+  1) PMIC 的 INT 引脚（哪个 EINT / GPIO）
+  2) 面板型号 + LK 建 framebuffer 的基地址/分辨率/stride（做 simplefb 或 DSI）
